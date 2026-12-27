@@ -1,64 +1,338 @@
-
 rules_version = '2';
-
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // CEK LOGIN
+    // ===== Helper Functions =====
     function signedIn() {
       return request.auth != null;
     }
 
-    // ADMIN UTAMA
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function profilePath() {
+      return /databases/$(database)/documents/userProfiles/$(request.auth.uid);
+    }
+
+    function hasProfile() {
+      return signedIn() && exists(profilePath());
+    }
+
+    function profileData() {
+      return get(profilePath()).data;
+    }
+
     function isAdmin() {
-      return signedIn()
-        && request.auth.token.email == 'abishaqdaf@gmail.com'
-        && request.auth.token.email_verified == true;
+      return hasProfile() && profileData().get('role', '') == 'admin';
     }
 
-    // CEK STATUS ANGGOTA
-    function isApprovedUser() {
-      return signedIn()
-        && exists(
-          /databases/$(database)/documents/users/$(request.auth.uid)
-        )
-        && get(
-          /databases/$(database)/documents/users/$(request.auth.uid)
-        ).data.status == 'approved';
+    function isActivePengurus() {
+      return hasProfile()
+        && profileData().get('role', '') == 'pengurus'
+        && profileData().get('status', '') == 'active';
     }
 
-    // USERS
-    match /users/{uid} {
-
-      // Admin semua akses, anggota hanya membaca profil sendiri
-      allow read: if isAdmin()
-        || (signedIn() && request.auth.uid == uid);
-
-      // Hanya Admin yang boleh mengubah status dan data akun
-      allow create, update, delete: if isAdmin();
+    function isStaff() {
+      return isAdmin() || isActivePengurus();
     }
 
-    // PERMINTAAN HAK AKSES
-    match /access_requests/{uid} {
+    function validString(value, min, max) {
+      return value is string && value.size() >= min && value.size() <= max;
+    }
 
-      // Admin melihat semua, anggota melihat permintaannya sendiri
-      allow read: if isAdmin()
-        || (signedIn() && request.auth.uid == uid);
+    // anggota ruang chat
+    function isMember(roomId) {
+      return isStaff() && request.auth.uid in
+        get(/databases/$(database)/documents/chatRooms/$(roomId)).data.members;
+    }
 
-      // Anggota hanya boleh mengajukan permintaan sendiri
-      allow create: if signedIn()
-        && request.auth.uid == uid
-        && request.resource.data.uid == request.auth.uid
+    // anggota lain hanya boleh mengubah status dibaca, diterima, dan reaksi miliknya
+    function chatMetaOnly() {
+      return isStaff()
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['readBy', 'deliveredTo', 'reactions'])
+        && request.resource.data.get('reactions', {})
+             .diff(resource.data.get('reactions', {}))
+             .affectedKeys().hasOnly([request.auth.uid]);
+    }
+
+    // ===== Access Requests =====
+    match /accessRequests/{uid} {
+      allow create: if isOwner(uid)
+        && request.resource.data.keys().hasOnly([
+          'uid', 'name', 'email', 'status', 'createdAt',
+          'requestedRole', 'note', 'authMethod'
+        ])
+        && request.resource.data.uid == uid
         && request.resource.data.email == request.auth.token.email
-        && request.resource.data.status == 'pending';
+        && request.resource.data.status == 'pending'
+        && validString(request.resource.data.name, 1, 100)
+        && validString(request.resource.data.requestedRole, 1, 80)
+        && (!('note' in request.resource.data) || request.resource.data.note is string)
+        && (!('authMethod' in request.resource.data)
+            || request.resource.data.authMethod in ['email', 'google']);
 
-      // Persetujuan hanya oleh Admin
-      allow update, delete: if isAdmin();
+      allow read: if isOwner(uid) || isAdmin();
+
+      allow update: if isAdmin()
+        && request.resource.data.keys().hasOnly([
+          'uid', 'name', 'email', 'status', 'createdAt',
+          'requestedRole', 'note', 'authMethod', 'reviewedBy', 'reviewedAt'
+        ])
+        && request.resource.data.status in ['pending', 'active', 'inactive', 'approved', 'rejected'];
+
+      allow delete: if isAdmin();
     }
 
-    // SELURUH DATA APLIKASI
+    // ===== User Profiles =====
+    match /userProfiles/{uid} {
+      allow read: if isOwner(uid) || isStaff();
+
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly(['role', 'status', 'createdAt', 'email', 'name', 'position'])
+        && request.resource.data.role in ['admin', 'pengurus', 'viewer']
+        && request.resource.data.status in ['active', 'inactive'];
+
+      allow update: if
+        // admin: kelola penuh
+        (isAdmin()
+          && request.resource.data.keys().hasOnly([
+               'role', 'status', 'createdAt', 'updatedAt', 'email', 'name',
+               'position', 'phone', 'address', 'bio', 'photoUrl'])
+          && request.resource.data.role in ['admin', 'pengurus', 'viewer']
+          && request.resource.data.status in ['active', 'inactive'])
+        // pemilik akun: hanya data profil pribadi
+        || (isOwner(uid) && isStaff()
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['name', 'phone', 'address', 'bio', 'photoUrl', 'updatedAt'])
+          && validString(request.resource.data.name, 1, 100));
+
+      allow delete: if isAdmin();
+    }
+
+    // ===== Students =====
+    match /students/{id} {
+      allow read: if isStaff();
+      allow create, update: if isAdmin()
+        || (isActivePengurus() && profileData().get('position', '') == 'Pengelola Data Santri'
+        && request.resource.data.keys().hasAll(['name', 'nis', 'updatedBy'])
+        && validString(request.resource.data.name, 1, 100)
+        && request.resource.data.updatedBy == request.auth.uid);
+      allow delete: if isAdmin();
+    }
+
+    // ===== Registrations =====
+    match /registrations/{id} {
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+        && request.resource.data.keys().hasAll(['applicantName', 'status', 'updatedBy'])
+        && validString(request.resource.data.applicantName, 1, 100)
+        && request.resource.data.status in ['BARU', 'DIVERIFIKASI', 'SELEKSI', 'DITERIMA', 'DITOLAK']
+        && request.resource.data.updatedBy == request.auth.uid;
+      allow delete: if isAdmin();
+    }
+
+    // ===== Payments =====
+    match /payments/{id} {
+      allow read: if isStaff();
+      allow create, update: if isAdmin()
+        || (isActivePengurus() && profileData().get('position', '') == 'Bendahara'
+        && request.resource.data.keys().hasAll(['studentId', 'amount', 'updatedBy'])
+        && request.resource.data.amount is number
+        && request.resource.data.amount >= 0
+        && request.resource.data.updatedBy == request.auth.uid);
+      allow delete: if isAdmin();
+    }
+
+    // ===== Attendance =====
+    match /attendance/{id} {
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+        && request.resource.data.keys().hasAll(['studentId', 'studentName', 'date', 'status', 'updatedBy'])
+        && validString(request.resource.data.studentName, 1, 100)
+        && request.resource.data.status in ['HADIR', 'IZIN', 'SAKIT', 'ALPA']
+        && request.resource.data.updatedBy == request.auth.uid;
+      allow delete: if isAdmin();
+    }
+
+    // ===== Tahfidz =====
+    match /tahfidz/{id} {
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+        && request.resource.data.keys().hasAll(['studentId', 'studentName', 'date', 'type', 'surah', 'updatedBy'])
+        && request.resource.data.type in ['SETORAN', 'MUROJAAH']
+        && request.resource.data.updatedBy == request.auth.uid;
+      allow delete: if isAdmin();
+    }
+
+    // ===== Schedules =====
+    match /schedules/{id} {
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+        && request.resource.data.keys().hasAll(['day', 'startTime', 'endTime', 'className', 'subject', 'updatedBy'])
+        && request.resource.data.updatedBy == request.auth.uid;
+      allow delete: if isAdmin();
+    }
+
+    // ===== Dormitories =====
+    match /dormitories/{id} {
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+        && request.resource.data.keys().hasAll(['roomName', 'capacity', 'updatedBy'])
+        && request.resource.data.capacity is int
+        && request.resource.data.capacity >= 0
+        && request.resource.data.updatedBy == request.auth.uid;
+      allow delete: if isAdmin();
+    }
+
+    // ===== Permits =====
+    match /permits/{id} {
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+        && request.resource.data.keys().hasAll(['studentName', 'permitType', 'status', 'updatedBy'])
+        && request.resource.data.status in ['DIAJUKAN', 'DISETUJUI', 'DITOLAK', 'SELESAI']
+        && request.resource.data.updatedBy == request.auth.uid;
+      allow delete: if isAdmin();
+    }
+
+    // ===== Guardian Messages =====
+    match /guardianMessages/{id} {
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+        && request.resource.data.keys().hasAll(['guardianName', 'guardianPhone', 'subject', 'message', 'channel', 'status', 'updatedBy'])
+        && request.resource.data.channel in ['WhatsApp', 'Telepon', 'Surat', 'Pertemuan']
+        && request.resource.data.status in ['DRAF', 'SIAP DIKIRIM', 'TERKIRIM', 'DITINDAKLANJUTI']
+        && request.resource.data.updatedBy == request.auth.uid;
+      allow delete: if isAdmin();
+    }
+
+    // ===== Academic Grades =====
+    match /academicGrades/{id} {
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+        && request.resource.data.keys().hasAll(['studentId', 'studentName', 'subject', 'semester', 'academicYear', 'score', 'updatedBy'])
+        && request.resource.data.score is number
+        && request.resource.data.score >= 0
+        && request.resource.data.score <= 100
+        && request.resource.data.semester in ['Ganjil', 'Genap']
+        && request.resource.data.updatedBy == request.auth.uid;
+      allow delete: if isAdmin();
+    }
+
+    // ===== Announcements =====
+    match /announcements/{id} {
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+        && request.resource.data.keys().hasAll(['title', 'body', 'updatedBy'])
+        && validString(request.resource.data.title, 1, 120)
+        && request.resource.data.updatedBy == request.auth.uid;
+      allow delete: if isAdmin();
+    }
+
+    // ===== Events =====
+    match /events/{id} {
+      allow read: if isStaff();
+      allow create, update: if isStaff()
+        && request.resource.data.keys().hasAll(['title', 'date', 'updatedBy'])
+        && validString(request.resource.data.title, 1, 120)
+        && request.resource.data.updatedBy == request.auth.uid;
+      allow delete: if isAdmin();
+    }
+
+    // ===== App Settings =====
+    match /appSettings/{id} {
+      allow read, write: if isAdmin();
+    }
+
+    // ===== CHAT: Ruang Pengurus (semua anggota) =====
+    match /chatMessages/{messageId} {
+      allow read: if isStaff();
+
+      allow create: if isStaff()
+        && request.resource.data.keys().hasAll(['uid', 'name', 'role', 'text', 'createdAt'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.role in ['admin', 'pengurus']
+        && validString(request.resource.data.text, 0, 4000)
+        && request.resource.data.createdAt == request.time;
+
+      allow update: if isAdmin()
+        || (isStaff()
+            && resource.data.uid == request.auth.uid
+            && request.resource.data.uid == resource.data.uid
+            && request.resource.data.createdAt == resource.data.createdAt)
+        || chatMetaOnly();
+
+      allow delete: if isAdmin()
+        || (isStaff() && resource.data.uid == request.auth.uid);
+    }
+
+    // ===== CHAT: chat pribadi dan grup =====
+    match /chatRooms/{roomId} {
+      allow read: if isStaff() && request.auth.uid in resource.data.members;
+
+      allow create: if isStaff()
+        && request.auth.uid in request.resource.data.members
+        && request.resource.data.members.size() <= 100
+        && request.resource.data.type in ['direct', 'group']
+        && (request.resource.data.type == 'direct'
+            ? request.resource.data.members.size() == 2
+            : (validString(request.resource.data.get('name', ''), 1, 60)
+               && request.resource.data.createdBy == request.auth.uid));
+
+      allow update: if isStaff()
+        && request.auth.uid in resource.data.members
+        && request.resource.data.type == resource.data.type
+        && (
+          // 1) metadata: semua anggota
+          (request.resource.data.members == resource.data.members
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['lastText', 'lastAt', 'lastSender', 'lastSenderName',
+                           'lastMsgId', 'unread', 'names']))
+          // 2) admin aplikasi atau pembuat grup: ganti nama dan anggota
+          || isAdmin()
+          || (resource.data.type == 'group'
+              && resource.data.get('createdBy', '') == request.auth.uid)
+          // 3) anggota biasa: keluar dari grup
+          || (resource.data.type == 'group'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members'])
+              && resource.data.members.removeAll([request.auth.uid]).toSet()
+                 == request.resource.data.members.toSet())
+        );
+
+      allow delete: if isAdmin();
+
+      match /messages/{messageId} {
+        allow read: if isMember(roomId);
+
+        allow create: if isMember(roomId)
+          && request.resource.data.senderId == request.auth.uid
+          && validString(request.resource.data.text, 0, 4000);
+
+        allow update: if isMember(roomId) && (
+  (resource.data.senderId == request.auth.uid
+    && request.resource.data.senderId == resource.data.senderId
+    && request.resource.data.createdAt == resource.data.createdAt)
+  || isAdmin()
+  || chatMetaOnly()
+);
+
+        allow delete: if isAdmin()
+          || (isStaff() && resource.data.senderId == request.auth.uid);
+      }
+    }
+
+    // ===== CHAT: status sedang mengetik =====
+    match /chatTyping/{id} {
+      allow read, write: if isStaff() && (
+        id == 'general' ||
+        (exists(/databases/$(database)/documents/chatRooms/$(id)) &&
+         request.auth.uid in get(/databases/$(database)/documents/chatRooms/$(id)).data.members));
+    }
+
+    // ===== Default Deny =====
     match /{document=**} {
-      allow read, write: if isAdmin() || isApprovedUser();
+      allow read, write: if false;
     }
   }
 }
